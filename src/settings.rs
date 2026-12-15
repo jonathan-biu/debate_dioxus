@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)] // a field missing from an older file must not reset all the others
 pub struct Settings {
     pub language: String,
     pub theme: String,
@@ -54,10 +55,12 @@ fn settings_path() -> std::path::PathBuf {
 }
 
 pub fn load() -> Settings {
-    fs::read_to_string(settings_path())
+    let mut settings: Settings = fs::read_to_string(settings_path())
         .ok()
         .and_then(|s| toml::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    settings.speech_timer_default = settings.speech_timer_default.clamp(1, 60);
+    settings
 }
 
 pub fn save(s: &Settings) {
@@ -67,5 +70,16 @@ pub fn save(s: &Settings) {
     }
     if let Ok(toml) = toml::to_string_pretty(s) {
         let _ = fs::write(path, toml);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_fields_keep_the_rest() {
+        let s: Settings = toml::from_str("language = \"he\"").unwrap();
+        assert_eq!(s, Settings { language: "he".into(), ..Default::default() });
     }
 }

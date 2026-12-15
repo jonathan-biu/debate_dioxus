@@ -1,9 +1,27 @@
-use crate::types::{Debate, Speech};
+use crate::types::{Debate, Speech, SPEAKER_ORDER};
 use once_cell::sync::OnceCell;
 use rusqlite::{params, Connection};
 use std::sync::Mutex;
 
 static DB: OnceCell<Mutex<Connection>> = OnceCell::new();
+
+const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS debates (
+        id        TEXT PRIMARY KEY,
+        motion    TEXT NOT NULL,
+        infoslide TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS speeches (
+        debate_id TEXT NOT NULL,
+        role      TEXT NOT NULL,
+        speaker   TEXT NOT NULL DEFAULT '',
+        speech    TEXT NOT NULL DEFAULT '',
+        rebuttal  TEXT NOT NULL DEFAULT '',
+        poi       TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (debate_id, role),
+        FOREIGN KEY (debate_id) REFERENCES debates(id) ON DELETE CASCADE
+    );
+";
 
 pub fn init() {
     let db_path = dirs::data_local_dir()
@@ -12,26 +30,7 @@ pub fn init() {
         .join("debate.db3");
     std::fs::create_dir_all(db_path.parent().unwrap()).expect("create data dir");
     let conn = Connection::open(&db_path).expect("open db");
-    conn.execute_batch(
-        "
-        CREATE TABLE IF NOT EXISTS debates (
-            id        TEXT PRIMARY KEY,
-            motion    TEXT NOT NULL,
-            infoslide TEXT NOT NULL DEFAULT ''
-        );
-        CREATE TABLE IF NOT EXISTS speeches (
-            debate_id TEXT NOT NULL,
-            role      TEXT NOT NULL,
-            speaker   TEXT NOT NULL DEFAULT '',
-            speech    TEXT NOT NULL DEFAULT '',
-            rebuttal  TEXT NOT NULL DEFAULT '',
-            poi       TEXT NOT NULL DEFAULT '',
-            PRIMARY KEY (debate_id, role),
-            FOREIGN KEY (debate_id) REFERENCES debates(id) ON DELETE CASCADE
-        );
-    ",
-    )
-    .expect("init schema");
+    conn.execute_batch(SCHEMA).expect("init schema");
     // migrate existing DBs that lack the infoslide column
     conn.execute_batch("ALTER TABLE debates ADD COLUMN infoslide TEXT NOT NULL DEFAULT '';")
         .ok();
@@ -75,21 +74,43 @@ pub fn create_debate(id: &str, motion: &str, infoslide: &str) {
     });
 }
 
-pub fn upsert_debate(id: &str, motion: &str, infoslide: &str) {
-    with_db(|conn| {
-        conn.execute(
-            "INSERT OR REPLACE INTO debates (id, motion, infoslide) VALUES (?1, ?2, ?3)",
-            params![id, motion, infoslide],
-        )
-        .unwrap();
-        for role in ["PM", "LO", "DPM", "DLO", "MG", "MO", "GW", "OW"] {
-            conn.execute(
+/// A debate fetched from the remote DB, with the speeches that exist there.
+pub struct RemoteDebate {
+    pub id: String,
+    pub motion: String,
+    pub infoslide: String,
+    pub speeches: Vec<(String, Speech)>,
+}
+
+/// Import remote debates atomically: either all of them are written or none are.
+pub fn import_debates(debates: &[RemoteDebate]) -> Result<(), String> {
+    with_db(|conn| import_into(conn, debates)).map_err(|e| e.to_string())
+}
+
+fn import_into(conn: &Connection, debates: &[RemoteDebate]) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    for d in debates {
+        // Not INSERT OR REPLACE: that deletes the old row first, cascading to its speeches
+        tx.execute(
+            "INSERT INTO debates (id, motion, infoslide) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET motion=excluded.motion, infoslide=excluded.infoslide",
+            params![d.id, d.motion, d.infoslide],
+        )?;
+        for role in SPEAKER_ORDER {
+            tx.execute(
                 "INSERT OR IGNORE INTO speeches (debate_id, role) VALUES (?1, ?2)",
-                params![id, role],
-            )
-            .unwrap();
+                params![d.id, role],
+            )?;
         }
-    });
+        for (role, s) in &d.speeches {
+            tx.execute(
+                "UPDATE speeches SET speaker=?1, speech=?2, rebuttal=?3, poi=?4
+                 WHERE debate_id=?5 AND role=?6",
+                params![s.speaker, s.speech, s.rebuttal, s.poi, d.id, role],
+            )?;
+        }
+    }
+    tx.commit()
 }
 
 pub fn delete_debate(id: &str) {
@@ -155,19 +176,12 @@ pub fn get_debate(id: &str) -> Option<Debate> {
     })
 }
 
-pub fn save_speech(
-    debate_id: &str,
-    role: &str,
-    speaker: &str,
-    speech: &str,
-    rebuttal: &str,
-    poi: &str,
-) {
+pub fn save_speech(debate_id: &str, role: &str, speech: &str, rebuttal: &str, poi: &str) {
     with_db(|conn| {
         conn.execute(
-            "UPDATE speeches SET speaker=?1, speech=?2, rebuttal=?3, poi=?4
-             WHERE debate_id=?5 AND role=?6",
-            params![speaker, speech, rebuttal, poi, debate_id, role],
+            "UPDATE speeches SET speech=?1, rebuttal=?2, poi=?3
+             WHERE debate_id=?4 AND role=?5",
+            params![speech, rebuttal, poi, debate_id, role],
         )
         .unwrap();
     });
@@ -183,4 +197,35 @@ pub fn save_speakers(debate_id: &str, speakers: &[(&str, &str)]) {
             .unwrap();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_updates_without_wiping_speeches() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(
+            "INSERT INTO debates (id, motion) VALUES ('d', 'old');
+             INSERT INTO speeches (debate_id, role, speech) VALUES ('d', 'PM', 'local'), ('d', 'LO', 'local');",
+        )
+        .unwrap();
+
+        let lo = Speech { speech: "remote".into(), ..Default::default() };
+        import_into(&conn, &[RemoteDebate {
+            id: "d".into(),
+            motion: "new".into(),
+            infoslide: String::new(),
+            speeches: vec![("LO".into(), lo)],
+        }])
+        .unwrap();
+
+        let speech = |role: &str| -> String {
+            conn.query_row("SELECT speech FROM speeches WHERE role=?1", [role], |r| r.get(0)).unwrap()
+        };
+        let motion: String = conn.query_row("SELECT motion FROM debates", [], |r| r.get(0)).unwrap();
+        assert_eq!((motion.as_str(), speech("PM").as_str(), speech("LO").as_str()), ("new", "local", "remote"));
+    }
 }

@@ -16,6 +16,7 @@ use dioxus::desktop::use_window;
 use dioxus::prelude::*;
 use i18n::Lang;
 use settings::Settings;
+use sync::SyncState;
 
 const MAIN_CSS: Asset = asset!("/assets/main.css");
 const APP_ICON_ICO: &[u8] = include_bytes!("../assets/debate_logo.ico");
@@ -73,6 +74,10 @@ fn App() -> Element {
     provide_context(settings);
     provide_context(show_settings);
     provide_context(sync_version);
+    provide_context(SyncState {
+        running: use_signal(|| false),
+        status: use_signal(|| None),
+    });
     provide_context(Lang(lang));
 
     use_effect(move || {

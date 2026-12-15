@@ -1,5 +1,6 @@
 use dioxus::prelude::*;
-use crate::{i18n::{t, Lang}, settings::{self, Settings}, components::icons::IconClose, sync};
+use dioxus::core::spawn_forever;
+use crate::{i18n::{t, Lang}, settings::{self, Settings}, components::icons::IconClose, sync::{self, SyncState}};
 
 #[component]
 pub fn SettingsModal() -> Element {
@@ -8,7 +9,23 @@ pub fn SettingsModal() -> Element {
     let mut show = use_context::<Signal<bool>>();
     let mut s = use_context::<Signal<Settings>>();
     let mut sync_version = use_context::<Signal<u32>>();
-    let mut sync_status: Signal<Option<Result<(), String>>> = use_signal(|| None);
+    let SyncState { running: mut sync_running, status: mut sync_status } = use_context::<SyncState>();
+    let sync_disabled = *sync_running.read() || s.read().turso_url.is_empty() || s.read().turso_token.is_empty();
+
+    // Not `spawn`: that would cancel the sync when this modal is closed
+    let mut start_sync = move |push: bool| {
+        if *sync_running.peek() { return; }
+        let url   = s.read().turso_url.clone();
+        let token = s.read().turso_token.clone();
+        *sync_running.write() = true;
+        *sync_status.write() = None;
+        spawn_forever(async move {
+            let res = if push { sync::push(&url, &token).await } else { sync::pull(&url, &token).await };
+            if res.is_ok() { *sync_version.write() += 1; }
+            *sync_status.write() = Some(res);
+            *sync_running.write() = false;
+        });
+    };
 
     let save = move || settings::save(&s.read());
 
@@ -49,7 +66,9 @@ pub fn SettingsModal() -> Element {
                             r#type: "number", min: "1", max: "60",
                             value: "{s.read().speech_timer_default}",
                             oninput: move |e| {
-                                if let Ok(v) = e.value().parse::<u32>() { s.write().speech_timer_default = v; save(); }
+                                if let Ok(v) = e.value().parse::<u32>() {
+                                    if v >= 1 { s.write().speech_timer_default = v.min(60); save(); }
+                                }
                             },
                         }
                         span { " {t(&lang, \"settings.minutes\")}" }
@@ -104,31 +123,13 @@ pub fn SettingsModal() -> Element {
                         }
                         div { class: "sync-buttons", style: "display:flex;gap:8px;",
                             button {
-                                disabled: s.read().turso_url.is_empty() || s.read().turso_token.is_empty(),
-                                onclick: move |_| {
-                                    let url   = s.read().turso_url.clone();
-                                    let token = s.read().turso_token.clone();
-                                    *sync_status.write() = None;
-                                    spawn(async move {
-                                        let res = sync::push(&url, &token).await;
-                                        if res.is_ok() { *sync_version.write() += 1; }
-                                        *sync_status.write() = Some(res);
-                                    });
-                                },
+                                disabled: sync_disabled,
+                                onclick: move |_| start_sync(true),
                                 {t(&lang, "settings.sync_push")}
                             }
                             button {
-                                disabled: s.read().turso_url.is_empty() || s.read().turso_token.is_empty(),
-                                onclick: move |_| {
-                                    let url   = s.read().turso_url.clone();
-                                    let token = s.read().turso_token.clone();
-                                    *sync_status.write() = None;
-                                    spawn(async move {
-                                        let res = sync::pull(&url, &token).await;
-                                        if res.is_ok() { *sync_version.write() += 1; }
-                                        *sync_status.write() = Some(res);
-                                    });
-                                },
+                                disabled: sync_disabled,
+                                onclick: move |_| start_sync(false),
                                 {t(&lang, "settings.sync_pull")}
                             }
                         }

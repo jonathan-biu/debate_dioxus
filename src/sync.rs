@@ -1,6 +1,14 @@
-use reqwest::Client;
+use dioxus::prelude::Signal;
+use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
-use crate::db;
+use crate::{db, types::Speech};
+
+/// Lives at app level so a sync keeps running after the settings modal is closed.
+#[derive(Clone, Copy)]
+pub struct SyncState {
+    pub running: Signal<bool>,
+    pub status: Signal<Option<Result<(), String>>>,
+}
 
 async fn execute(client: &Client, url: &str, token: &str, stmt: Value) -> Result<Value, String> {
     let body = json!({ "requests": [{ "type": "execute", "stmt": stmt }, { "type": "close" }] });
@@ -8,13 +16,29 @@ async fn execute(client: &Client, url: &str, token: &str, stmt: Value) -> Result
         .post(format!("{}/v2/pipeline", url))
         .bearer_auth(token)
         .json(&body)
-        .send().await.map_err(|e| e.to_string())?
-        .json::<Value>().await.map_err(|e| e.to_string())?;
+        .send().await.map_err(|e| e.to_string())?;
+    let status = res.status();
+    let body = res.text().await.map_err(|e| e.to_string())?;
+    parse_response(status, &body)
+}
 
-    if let Some(err) = res["results"][0]["error"].as_str() {
-        return Err(err.to_string());
+/// Errors arrive as a non-2xx status, or as a 200 whose result has `"type": "error"`.
+fn parse_response(status: StatusCode, body: &str) -> Result<Value, String> {
+    fn message(e: &Value) -> Option<String> {
+        e.as_str().or_else(|| e["message"].as_str()).map(str::to_string)
     }
-    Ok(res["results"][0]["response"]["result"].clone())
+    let parsed = serde_json::from_str::<Value>(body);
+    if !status.is_success() {
+        let detail = parsed.ok()
+            .and_then(|v| message(&v["error"]).or_else(|| message(&v)))
+            .unwrap_or_else(|| body.trim().to_string());
+        return Err(format!("HTTP {status}: {detail}"));
+    }
+    let result = &parsed.map_err(|e| e.to_string())?["results"][0];
+    if result["type"] != "ok" {
+        return Err(message(&result["error"]).unwrap_or_else(|| "Unexpected response from server".into()));
+    }
+    Ok(result["response"]["result"].clone())
 }
 
 async fn exec_sql(client: &Client, url: &str, token: &str, sql: &str, args: Vec<Value>) -> Result<Value, String> {
@@ -69,27 +93,55 @@ pub async fn pull(url: &str, token: &str) -> Result<(), String> {
     let url = url.as_str();
     let client = Client::new();
 
-    let debates_res = exec_sql(&client, url, token, "SELECT id, motion, infoslide FROM debates", vec![]).await?;
+    let debates_res = match exec_sql(&client, url, token, "SELECT id, motion, infoslide FROM debates", vec![]).await {
+        // Remote schema from before infoslides existed
+        Err(e) if e.contains("no such column") =>
+            exec_sql(&client, url, token, "SELECT id, motion, '' FROM debates", vec![]).await?,
+        res => res?,
+    };
     let rows = debates_res["rows"].as_array().cloned().unwrap_or_default();
 
+    // Fetch everything before touching the local DB, so a failed pull changes nothing
+    let mut debates = Vec::new();
     for row in rows {
         let id        = row[0]["value"].as_str().unwrap_or("").to_string();
         let motion    = row[1]["value"].as_str().unwrap_or("").to_string();
         let infoslide = row[2]["value"].as_str().unwrap_or("").to_string();
-        db::upsert_debate(&id, &motion, &infoslide);
 
         let speeches_res = exec_sql(&client, url, token,
             "SELECT role, speaker, speech, rebuttal, poi FROM speeches WHERE debate_id = ?",
             vec![json!(id)]).await?;
 
+        let mut speeches = Vec::new();
         for srow in speeches_res["rows"].as_array().cloned().unwrap_or_default() {
             let role     = srow[0]["value"].as_str().unwrap_or("").to_string();
             let speaker  = srow[1]["value"].as_str().unwrap_or("").to_string();
             let speech   = srow[2]["value"].as_str().unwrap_or("").to_string();
             let rebuttal = srow[3]["value"].as_str().unwrap_or("").to_string();
             let poi      = srow[4]["value"].as_str().unwrap_or("").to_string();
-            db::save_speech(&id, &role, &speaker, &speech, &rebuttal, &poi);
+            speeches.push((role, Speech { speaker, speech, rebuttal, poi }));
         }
+        debates.push(db::RemoteDebate { id, motion, infoslide, speeches });
     }
-    Ok(())
+    db::import_debates(&debates)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surfaces_server_errors() {
+        let sql = r#"{"results":[{"type":"error","error":{"message":"no such table: debates"}}]}"#;
+        assert_eq!(parse_response(StatusCode::OK, sql), Err("no such table: debates".into()));
+        let auth = parse_response(StatusCode::UNAUTHORIZED, r#"{"error":"bad token"}"#);
+        assert_eq!(auth, Err("HTTP 401 Unauthorized: bad token".into()));
+        assert!(parse_response(StatusCode::OK, "{}").is_err());
+    }
+
+    #[test]
+    fn returns_result_on_success() {
+        let ok = r#"{"results":[{"type":"ok","response":{"type":"execute","result":{"rows":[]}}}]}"#;
+        assert_eq!(parse_response(StatusCode::OK, ok), Ok(json!({ "rows": [] })));
+    }
 }

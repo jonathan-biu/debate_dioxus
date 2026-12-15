@@ -62,31 +62,59 @@ fn placement_color(p: usize) -> &'static str {
     }
 }
 
+fn push_char(out: &mut String, c: char, line_start: &mut bool) {
+    match c {
+        '\n' => {
+            out.push_str("<br>");
+            *line_start = true;
+            return;
+        }
+        '\t' => {
+            out.push_str("&nbsp;&nbsp;&nbsp;&nbsp;");
+            return;
+        }
+        ' ' if *line_start => {
+            out.push_str("&nbsp;");
+            return;
+        }
+        '&' => out.push_str("&amp;"),
+        '<' => out.push_str("&lt;"),
+        '>' => out.push_str("&gt;"),
+        _ => out.push(c),
+    }
+    *line_start = false;
+}
+
+/// Convert user text to HTML: `*red*` and `$blue$` become highlights, the rest is escaped.
 fn format_text(s: &str) -> String {
     let mut out = String::new();
-    let mut chars = s.chars().peekable();
     let mut line_start = true;
-    while let Some(c) = chars.next() {
-        match c {
-            '*' => {
-                line_start = false;
-                let inner: String = chars.by_ref().take_while(|&x| x != '*').collect();
-                out.push_str(&format!(
-                    "<strong style=\"color: var(--highlight-red, red);\">{inner}</strong>"
-                ));
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        let color = match c {
+            '*' => "var(--highlight-red, red)",
+            '$' => "var(--highlight-blue, blue)",
+            _ => {
+                push_char(&mut out, c, &mut line_start);
+                continue;
             }
-            '$' => {
-                line_start = false;
-                let inner: String = chars.by_ref().take_while(|&x| x != '$').collect();
-                out.push_str(&format!(
-                    "<strong style=\"color: var(--highlight-blue, blue);\">{inner}</strong>"
-                ));
-            }
-            '\n' => { out.push_str("<br>"); line_start = true; }
-            '\t' => out.push_str("&nbsp;&nbsp;&nbsp;&nbsp;"),
-            ' ' if line_start => out.push_str("&nbsp;"),
-            _ => { line_start = false; out.push(c); }
+        };
+        // A `$` right before a digit is a price ("$5 to $10"), not a closing marker
+        let close = rest.match_indices(c).map(|(i, _)| i).find(|&i| {
+            c != '$' || !rest[i + 1..].starts_with(|n: char| n.is_ascii_digit())
+        });
+        let Some(end) = close else {
+            push_char(&mut out, c, &mut line_start); // unmatched: show it as typed
+            continue;
+        };
+        out.push_str(&format!("<strong style=\"color: {color};\">"));
+        line_start = false;
+        for ch in rest[..end].chars() {
+            push_char(&mut out, ch, &mut line_start);
         }
+        out.push_str("</strong>");
+        rest = &rest[end + 1..];
     }
     out
 }
@@ -115,7 +143,7 @@ fn home_inner(param_id: Option<String>) -> Element {
     let desktop = use_window();
 
     let sync_version = use_context::<Signal<u32>>();
-    let mut last_sync = use_signal(|| 0u32);
+    let mut last_sync = use_signal(|| *sync_version.peek());
     use_effect(move || {
         let v = *sync_version.read();
         *debates.write() = db::get_debates();
@@ -579,5 +607,24 @@ fn InfoslideWindow(text: String, theme: String, font_size: String) -> Element {
         div { class: "page",
             p { dangerous_inner_html: "{html}" }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_text;
+
+    #[test]
+    fn highlights_matched_markers() {
+        assert_eq!(format_text("*א*"), "<strong style=\"color: var(--highlight-red, red);\">א</strong>");
+        assert_eq!(format_text("$a\nb$"), "<strong style=\"color: var(--highlight-blue, blue);\">a<br>b</strong>");
+    }
+
+    #[test]
+    fn keeps_plain_text_literal() {
+        assert_eq!(format_text("costs $5 million"), "costs $5 million");
+        assert_eq!(format_text("from $5 to $10"), "from $5 to $10");
+        assert_eq!(format_text("5 * 3"), "5 * 3");
+        assert_eq!(format_text("a < b & <img>"), "a &lt; b &amp; &lt;img&gt;");
     }
 }

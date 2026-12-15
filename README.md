@@ -9,7 +9,7 @@ A desktop application for managing and reviewing **British Parliamentary (BP)** 
 - **Create & manage debates** — store motions, an optional info slide, and all 8 speaker roles with their speeches
 - **Edit existing debates** — select any saved debate and jump back into the speech entry flow; after the final speaker the app auto-opens the review view
 - **Info slide** — attach an optional info slide to a motion; click the "Info Slide" button to open it in a separate themed popup window
-- **Speech entry** — record arguments, rebuttals, and POIs per speaker; navigating between speakers via the navbar loads existing data from the database
+- **Speech entry** — record arguments, rebuttals, and POIs per speaker; text is saved automatically when you leave a field, and navigating between speakers via the navbar loads existing data from the database
 - **Timer** — configurable speech timer (free numeric input) with audio bell cues (at 1 min elapsed, 1 min remaining, and time-up) and a per-session mute toggle
 - **Three review views:**
   - **Card View** — per-group speaker cards in a fixed 2×2 grid (OG/OO top, CG/CO bottom)
@@ -25,7 +25,8 @@ A desktop application for managing and reviewing **British Parliamentary (BP)** 
   - `Enter` — continue ordered list; `Shift+Enter` for plain newline
 - **Auto ordered lists** — type `1. text` and press Enter to auto-continue; supports alternating depth levels (numbers → letters → numbers…)
 - **Internationalization** — English and Hebrew (with full RTL layout support)
-- **Theming** — light / dark themes, configurable font size
+- **Theming** — light, dark, sepia, ocean and forest themes, configurable font size
+- **Cloud sync** — push debates to, or pull them from, a [Turso](https://turso.tech/) database (see [Cloud Sync](#cloud-sync))
 - **Persistent settings** — saved immediately on change to `settings.toml`
 
 ---
@@ -53,6 +54,7 @@ src/
 ├── types.rs                  # Debate & Speech structs, SPEAKER_ORDER
 ├── db.rs                     # SQLite CRUD (debates, speeches, speakers)
 ├── settings.rs               # Settings struct, load/save to settings.toml
+├── sync.rs                   # Push / pull to a remote Turso database
 ├── i18n.rs                   # t() translation function, Lang context
 └── components/
     ├── icons.rs              # SVG icon components (flat, stroke-based)
@@ -86,13 +88,28 @@ Settings are saved immediately on change to `settings.toml` in `%LOCALAPPDATA%\d
 | Setting | Default | Description |
 |---|---|---|
 | `language` | `en` | UI language (`en` / `he`) |
-| `theme` | `light` | Color theme (`light` / `dark`) |
+| `theme` | `light` | Color theme (`light` / `dark` / `sepia` / `ocean` / `forest`) |
 | `font_size` | `medium` | Font size (`small` / `medium` / `large` / `extra-large`) |
 | `speech_timer_default` | `7` | Timer duration in minutes (free numeric input, 1–60) |
 | `enable_sound` | `true` | Bell sound on timer events |
 | `include_rebuttal` | `true` | Show rebuttal section in views |
 | `include_poi` | `true` | Show POI section in views |
 | `always_on_top` | `false` | Keep window above other windows |
+| `turso_url` | empty | Turso database URL (`libsql://…`) |
+| `turso_token` | empty | Turso auth token (stored in plain text) |
+
+---
+
+## Cloud Sync
+
+Enter your Turso database URL and auth token in Settings, then use:
+
+- **Push to Cloud** — uploads all local debates, overwriting the cloud copy of each
+- **Pull from Cloud** — downloads all cloud debates, overwriting the local copy of each; if the download fails, local data is left unchanged
+
+A sync keeps running if you close Settings; reopen it to see the result. Deletions are not synced: a deleted debate that was already pushed returns on the next pull.
+
+Local data is stored in `debate.db3`, in the same folder as `settings.toml`.
 
 ---
 
@@ -108,6 +125,9 @@ Settings are saved immediately on change to `settings.toml` in `%LOCALAPPDATA%\d
 ```bash
 # Development
 dx serve --platform desktop
+
+# Tests
+cargo test
 
 # Release build
 dx build --platform desktop --release
@@ -130,6 +150,8 @@ dx bundle --platform desktop --release
 | `dirs` | Platform-specific directory paths |
 | `async-std` | Async timer coroutine |
 | `ico` | App icon loading |
+| `uuid` | Debate IDs |
+| `reqwest` | HTTP client for cloud sync |
 
 ---
 
@@ -140,11 +162,13 @@ Inside speech fields, two inline markup tokens are supported:
 - `*text*` — renders bold in **red** (highlight key arguments)
 - `$text$` — renders bold in **blue** (highlight counter-arguments)
 
+A marker without a matching partner is shown as typed, and a `$` directly before a digit never closes a highlight, so prices like `$5 to $10` stay plain.
+
 ---
 
 ## Ordered Lists
 
-Type a list item manually and the editor continues it automatically:
+Type a list item manually (with a space after the period) and the editor continues it automatically:
 
 ```
 1. First point        ← type this, press Enter

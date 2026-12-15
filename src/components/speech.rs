@@ -21,12 +21,6 @@ const KEYBOARD_JS: &str = r#"
   if (window.__speechKeysInstalled) return;
   window.__speechKeysInstalled = true;
 
-  const state = new WeakMap();
-  function getState(el) {
-    if (!state.has(el)) state.set(el, { counter: 0, subCounter: 0 });
-    return state.get(el);
-  }
-
   // Use native setter so React/framework input handlers fire correctly
   const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
 
@@ -54,12 +48,14 @@ const KEYBOARD_JS: &str = r#"
     triggerInput(el);
   }
 
-  function toLetter(n) { return String.fromCharCode(96 + n); }
-
-  // Detect list depth from indentation (each level = 4 spaces)
-  function getDepth(line) {
-    const m = line.match(/^( *)/);
-    return m ? Math.floor(m[1].length / 4) : 0;
+  // 1 → a … 26 → z, 27 → aa …
+  function toLetter(n) {
+    let s = '';
+    for (; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(97 + (n - 1) % 26) + s;
+    return s;
+  }
+  function fromLetter(s) {
+    return [...s].reduce((n, c) => n * 26 + c.charCodeAt(0) - 96, 0);
   }
 
   // Build prefix for a given depth and counter
@@ -70,21 +66,33 @@ const KEYBOARD_JS: &str = r#"
       : indent + toLetter(counter) + '. '; // odd depth  → letters
   }
 
-  // Parse current line: returns { depth, counter, text } or null
+  // Parse current line: returns { depth, counter, text, prefixLen } or null.
+  // Needs a space after the period and the marker type makePrefix uses at that depth,
+  // so prose like "3.5 million" or "e.g. Norway" is not taken for a list item.
   function parseLine(line) {
-    const m = line.match(/^( *)(\d+|[a-z]+)\.\ ?(.*)$/);
+    const m = line.match(/^( *)(\d+|[a-z]{1,2})\. (.*)$/);
     if (!m) return null;
     const depth = Math.floor(m[1].length / 4);
-    const raw = m[2];
-    const counter = /^\d+$/.test(raw) ? parseInt(raw) : raw.charCodeAt(0) - 96;
-    const spaceLen = m[0][m[1].length + m[2].length + 1] === ' ' ? 1 : 0;
-    return { depth, counter, text: m[3], prefixLen: m[1].length + m[2].length + 1 + spaceLen };
+    const isNumber = /^\d+$/.test(m[2]);
+    if (isNumber !== (depth % 2 === 0)) return null;
+    const counter = isNumber ? parseInt(m[2]) : fromLetter(m[2]);
+    return { depth, counter, text: m[3], prefixLen: m[1].length + m[2].length + 2 };
+  }
+
+  // Counter for a new item at `depth` on the line starting at lineStart
+  function nextCounter(el, lineStart, depth) {
+    const prevLines = el.value.slice(0, lineStart).split('\n');
+    for (let i = prevLines.length - 1; i >= 0; i--) {
+      const p = parseLine(prevLines[i]);
+      if (p && p.depth === depth) return p.counter + 1;
+      if (p && p.depth < depth) break;
+    }
+    return 1;
   }
 
   document.addEventListener('keydown', function(ev) {
     const el = document.activeElement;
     if (!el || el.tagName !== 'TEXTAREA') return;
-    const st = getState(el);
     const ctrl = ev.ctrlKey || ev.metaKey;
 
     // ── Ctrl+B / Ctrl+D ─────────────────────────────────────────────────────
@@ -106,16 +114,9 @@ const KEYBOARD_JS: &str = r#"
         const newDepth = parsed.depth + 1;
         replaceRange(el, makePrefix(newDepth, 1), lineStart, lineStart + parsed.prefixLen);
       } else if (parsed.depth > 0) {
-        // dedent: decrease depth by 1, find parent counter from previous lines
+        // dedent: decrease depth by 1, continuing the parent list's numbering
         const newDepth = parsed.depth - 1;
-        // scan backwards to find the last line at newDepth to get its counter
-        const textBefore = el.value.slice(0, lineStart);
-        const prevLines = textBefore.split('\n');
-        let parentCounter = 1;
-        for (let i = prevLines.length - 1; i >= 0; i--) {
-          const p = parseLine(prevLines[i]);
-          if (p && p.depth === newDepth) { parentCounter = p.counter + 1; break; }
-        }
+        const parentCounter = nextCounter(el, lineStart, newDepth);
         replaceRange(el, makePrefix(newDepth, parentCounter), lineStart, lineStart + parsed.prefixLen);
       }
       return;
@@ -134,15 +135,13 @@ const KEYBOARD_JS: &str = r#"
       if (parsed.text.trim() === '') {
         // blank list line: dedent or exit
         if (parsed.depth > 0) {
-          replaceRange(el, '\n' + makePrefix(parsed.depth - 1, st.counter), lineStart, pos);
+          const newDepth = parsed.depth - 1;
+          replaceRange(el, makePrefix(newDepth, nextCounter(el, lineStart, newDepth)), lineStart, pos);
         } else {
-          st.counter = 0;
           replaceRange(el, '\n', lineStart, pos);
         }
       } else {
-        const next = parsed.counter + 1;
-        st.counter = parsed.depth === 0 ? next : st.counter;
-        insertAt(el, '\n' + makePrefix(parsed.depth, next), pos);
+        insertAt(el, '\n' + makePrefix(parsed.depth, parsed.counter + 1), pos);
       }
       return;
     }
@@ -159,6 +158,23 @@ const KEYBOARD_JS: &str = r#"
 })();
 "#;
 
+/// (speech, rebuttal, poi)
+type Texts = (String, String, String);
+
+/// Textareas are uncontrolled, so their content has to be pushed from Rust
+fn push_to_textareas((sp, rb, po): &Texts) {
+    eval(&format!(
+        r#"(function(){{
+          var s=document.getElementById('ta-speech');
+          var r=document.getElementById('ta-rebuttal');
+          var p=document.getElementById('ta-poi');
+          if(s)s.value={sp:?};
+          if(r)r.value={rb:?};
+          if(p)p.value={po:?};
+        }})();"#
+    ));
+}
+
 #[component]
 pub fn Speech(speaker: String, id: String) -> Element {
     let lang_ctx = use_context::<Lang>();
@@ -169,6 +185,13 @@ pub fn Speech(speaker: String, id: String) -> Element {
     let mut speech_val   = use_signal(String::new);
     let mut rebuttal_val = use_signal(String::new);
     let mut poi_val      = use_signal(String::new);
+
+    let sync_version = use_context::<Signal<u32>>();
+    // What the DB holds for the speaker on screen: (speaker, debate id, texts)
+    let mut saved = use_signal(|| None::<(String, String, Texts)>);
+    let current_texts = move || -> Texts {
+        (speech_val.peek().clone(), rebuttal_val.peek().clone(), poi_val.peek().clone())
+    };
 
     // Store props in signals so use_memo can track changes across re-renders
     let mut speaker_sig = use_signal(|| speaker.clone());
@@ -182,29 +205,34 @@ pub fn Speech(speaker: String, id: String) -> Element {
     let loaded = use_memo(move || {
         let sp = speaker_sig.read().clone();
         let id = id_sig.read().clone();
-        db::get_debate(&id).map(|d| {
+        let texts = db::get_debate(&id).map(|d| {
             let s = d.get_speech(&sp);
             (s.speech.clone(), s.rebuttal.clone(), s.poi.clone())
-        })
+        }).unwrap_or_default();
+        // Include the key: memos only notify when their value changes, so two speakers
+        // with identical (e.g. empty) texts would otherwise leave the old text on screen
+        (sp, id, texts, sync_version())
     });
 
-    // When loaded data changes (new speaker), update signals AND push to textareas via JS
+    // When loaded data changes (new speaker, or a sync), update signals AND push to textareas via JS
     use_effect(move || {
-        let (sp, rb, po) = loaded().unwrap_or_default();
-        *speech_val.write()   = sp.clone();
-        *rebuttal_val.write() = rb.clone();
-        *poi_val.write()      = po.clone();
-        let js = format!(
-            r#"(function(){{
-              var s=document.getElementById('ta-speech');
-              var r=document.getElementById('ta-rebuttal');
-              var p=document.getElementById('ta-poi');
-              if(s)s.value={sp:?};
-              if(r)r.value={rb:?};
-              if(p)p.value={po:?};
-            }})();"#
-        );
-        eval(&js);
+        let (sp, id, texts, _) = loaded();
+        // A sync finished while typing: keep the unsaved text rather than replacing it
+        let unsaved = saved.peek().as_ref()
+            .is_some_and(|(s, d, t)| *s == sp && *d == id && *t != current_texts());
+        if unsaved { return; }
+        speech_val.set(texts.0.clone());
+        rebuttal_val.set(texts.1.clone());
+        poi_val.set(texts.2.clone());
+        push_to_textareas(&texts);
+        saved.set(Some((sp, id, texts)));
+    });
+
+    // Toggling rebuttal/POI in settings mounts an empty textarea: refill it
+    let sections = use_memo(move || (settings.read().include_rebuttal, settings.read().include_poi));
+    use_effect(move || {
+        sections();
+        push_to_textareas(&current_texts());
     });
 
     // Install keyboard handler once
@@ -216,11 +244,22 @@ pub fn Speech(speaker: String, id: String) -> Element {
 
     let sp2   = speaker.clone();
     let did2  = id.clone();
-    let name2 = init_name.clone();
+
+    // Save only real edits, so an untouched screen never overwrites newer synced data
+    let save = use_callback(move |_: ()| {
+        let texts = current_texts();
+        let mut saved_now = saved.write();
+        if let Some((sp, id, old)) = saved_now.as_mut() {
+            if *old != texts {
+                db::save_speech(id, sp, &texts.0, &texts.1, &texts.2);
+                *old = texts;
+            }
+        }
+    });
 
     let handle_submit = move |e: FormEvent| {
         e.prevent_default();
-        db::save_speech(&did2, &sp2, &name2, &speech_val.read(), &rebuttal_val.read(), &poi_val.read());
+        save(());
 
         let idx = SPEAKER_ORDER.iter().position(|&r| r == sp2.as_str()).unwrap_or(0);
         if idx + 1 < SPEAKER_ORDER.len() {
@@ -244,7 +283,8 @@ pub fn Speech(speaker: String, id: String) -> Element {
                 h2 { "{title}" }
                 Timer {}
             }
-            form { onsubmit: handle_submit,
+            // Auto-save when focus leaves a field, e.g. on clicking another speaker in the navbar
+            form { onsubmit: handle_submit, onfocusout: move |_| save(()),
                 div {
                     label { {t(&lang, "speech.arguments")} }
                     textarea { id: "ta-speech", name: "speech",
